@@ -1,0 +1,73 @@
+# 步驟1: 載入與切分數據
+載入 CSV 檔案 (clear.csv)
+過濾訓練集 (Data_type_train == True) → df_train
+過濾測試集 (Data_type_train == False)
+  分離已知測試數據 (Disp. X 不為空) → df_test
+  分離待預測數據 (Disp. X 為空) → pred_test
+合併訓練與已知測試 → df_model  # 用於模型訓練
+
+# 步驟2: 偵測停機與重啟轉折點
+找出有停機的日期 (rpm == 0 且 feed == 0)
+對於每個日期:
+  掃描 Time 147~212 範圍
+  計算 Disp. X/Z 的眾數 (mode_x, mode_z)  # 處理兩軸時間差異
+  找出眾數首次出現時間，取 max(X_time, Z_time) → stable_start (停機穩定點)
+  收集 shutdown_points
+對於每個日期 (重啟點):
+  從 stable_start 後找出眾數變化最早時間 → restart_point
+  收集 restart_points
+
+# 步驟3: 根據轉折點切分 df_model
+初始化 df_before, df_after
+對於每個日期 in df_model:
+  如果無停機:
+    加入 df_before
+  否則:
+    取出 shutdown_time, restart_time
+    df_before += 數據 (Time <= shutdown_time)
+    df_after += 數據 (Time >= restart_time)  # 排除停機期
+
+# 步驟4: 特徵工程
+函數 create_features(df):
+  計算 thermal_load = rpm * feed / 1e6
+  計算 rpm_squared = rpm^2
+  計算 temp_mean/std/range/above_ambient (從 PT/TC 感測器)
+  計算 motor_temp_mean/above_ambient (從馬達感測器)
+  計算 time_normalized = Time / max(Time)
+  計算 cumulative_thermal_load (按日期累積)
+  計算 time_log = log(Time + 1)
+  計算交互項: rpm_temp_interaction, feed_temp_interaction, thermal_load_squared
+  計算梯度: temp_gradient, temp_acceleration, motor_temp_rate
+  返回 df
+
+應用於 df_before, df_after
+
+# 步驟5: 訓練停機前模型
+定義 X_features (PT01/03/10/08/02, Time 等)
+定義 Z_features (PT02/TC07/PT11/06/05, temp_std 等)
+從 df_before 取出 X, y (Disp. X), Z, yy (Disp. Z)
+分割 train/val/test (80/20, 再從 trainval 切 20% val)
+標準化 (RobustScaler)
+建構 MLP 模型: Dense(100, ReLU) → Dense(50, ReLU) → Dense(1)
+優化: Adam(lr=0.001), loss=MSE, metrics=MAE
+訓練: epochs=400, batch=32, EarlyStopping(patience=18, val_loss)
+評估: MSE, MAE, R2, RMSE  # 於 test set
+
+# 步驟6: 訓練停機後模型 (如果 df_after 不空)
+合併 baseline (從 shutdown_points 取 Disp. X/Z_baseline)
+計算 delta: Disp. X_delta = Disp. X - baseline
+重複步驟5，但 y = delta, 模型為 model_x_after 等
+
+# 步驟7: 生成預測與輸出
+計算整體 RMSE (合併前/後預測，使用主辦方公式)
+對於每個日期 in df_total:
+  取出 pred_day (待預測)
+  應用特徵工程
+  如果無停機:
+    使用 before 模型預測 Disp. X/Z
+  否則:
+    分 before (Time <=150), shutdown (150~210), after (>=210)
+    before: 使用 before 模型
+    shutdown: 固定為最後 before 值 (或已知最後值)
+    after: 使用 after 模型預測 delta + baseline
+  合併輸出 CSV (指定欄位), 存至資料夾
